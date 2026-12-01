@@ -32,6 +32,8 @@
 #   --mount      : 추가 볼륨 마운트. 반복 가능. 예: --mount /data/scene:/data:ro
 #   --detach     : 백그라운드로 띄운다 (gui/stream/shell). --name 필요.
 #                  세션 런처(scripts/session/session.sh)가 사용한다.
+#   --no-auto-build: 이미지 없음 시 자동 빌드 없이 즉시 실패
+#                    (env SIMENV_NO_AUTO_BUILD=1 로도 동일)
 #   --           : 이후 인자는 Isaac Sim 에 그대로 전달된다
 #
 # Examples:
@@ -58,11 +60,14 @@ CONTAINER_NAME=""
 CACHE_DIR="${HOME}/docker/isaac-sim"
 TIMEOUT=0
 DETACH=0
+AUTO_BUILD=1
+# CI 또는 빌드 권한 없는 환경: SIMENV_NO_AUTO_BUILD=1 로 실패 즉시 종료.
+if [[ "${SIMENV_NO_AUTO_BUILD:-0}" == "1" ]]; then AUTO_BUILD=0; fi
 ISAAC_ARGS=()
 EXTRA_MOUNTS=()
 
 print_usage() {
-  sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -78,6 +83,7 @@ while [[ $# -gt 0 ]]; do
     --timeout) TIMEOUT="$2"; shift 2 ;;
     --mount) EXTRA_MOUNTS+=("$2"); shift 2 ;;
     --detach) DETACH=1; shift ;;
+    --no-auto-build) AUTO_BUILD=0; shift ;;
     --) shift; ISAAC_ARGS+=("$@"); break ;;
     -*) echo "ERROR: unknown option '$1'" >&2; print_usage 1 ;;
     *) ISAAC_ARGS+=("$1"); shift ;;
@@ -116,10 +122,27 @@ if [[ -z "$IMAGE_NAME" ]]; then
 fi
 
 TAG="${IMAGE_NAME}:linux_amd64"
+# 이미지가 없으면 자동 빌드한다 (devsys build.sh 의 NEED_IMAGE_BUILD 패턴과 동일).
+#   빌드는 simenv/dockerfiles/build-matrix.sh 가 담당하고, run.sh 는 실행 직전
+#   필요한 이미지가 있는지만 확인한다. --no-auto-build 또는 SIMENV_NO_AUTO_BUILD=1
+#   은 빌드 없이 즉시 실패 (CI/빌드 권한 없는 환경).
 if ! docker image inspect "$TAG" >/dev/null 2>&1; then
-  echo "ERROR: image ${TAG} not found. Build it first:" >&2
-  echo "  ${REPO_ROOT}/dockerfiles/build-matrix.sh ${IMAGE_KEY}" >&2
-  exit 1
+  if [[ "$AUTO_BUILD" -eq 1 ]]; then
+    echo "=== image ${TAG} not found → auto-building (build-matrix.sh ${IMAGE_KEY}) ===" >&2
+    if ! bash "${REPO_ROOT}/dockerfiles/build-matrix.sh" "$IMAGE_KEY"; then
+      echo "ERROR: auto-build of ${TAG} failed" >&2
+      exit 1
+    fi
+    if ! docker image inspect "$TAG" >/dev/null 2>&1; then
+      echo "ERROR: image ${TAG} still not found after auto-build" >&2
+      exit 1
+    fi
+    echo "=== auto-build done: ${TAG} ===" >&2
+  else
+    echo "ERROR: image ${TAG} not found. Build it first:" >&2
+    echo "  ${REPO_ROOT}/dockerfiles/build-matrix.sh ${IMAGE_KEY}" >&2
+    exit 1
+  fi
 fi
 
 WORKSPACE="$(realpath "$WORKSPACE")"
@@ -225,13 +248,23 @@ case "$MODE" in
       -e "MOS_STREAM_HEIGHT=${MOS_STREAM_HEIGHT:-1080}"
     )
     ISAAC_ARGS+=(
+      # 5.0 (omni.services.livestream.nvcf) 설정 경로
       "--/app/livestream/port=${signal_port}"
       "--/app/livestream/publicEndpointAddress=${stream_host}"
-      "--/app/livestream/publicEndpointPort=${signal_port}"
+      # 6.0 (omni.kit.livestream.app) 설정 경로. 서로 다른 버전에서는 무시된다.
+      "--/exts/omni.kit.livestream.app/primaryStream/signalPort=${signal_port}"
+      "--/exts/omni.kit.livestream.app/primaryStream/publicIp=${stream_host}"
     )
     if [[ -n "${ISAACSIM_STREAM_PORT:-}" ]]; then
       # 명시 포트: 이 인스턴스만 해당 포트를 쓴다 (다중 인스턴스는 서로 다른 값).
-      ISAAC_ARGS+=("--/app/livestream/fixedHostPort=${ISAACSIM_STREAM_PORT}")
+      #   5.0 의 publicEndpointPort 는 **미디어** 포트다. 6.0 은 이 레거시 값을
+      #   primaryStream/streamPort 로 승계하므로, 여기에 시그널 포트를 넣으면
+      #   미디어 포트가 시그널 포트로 덮여 충돌한다.
+      ISAAC_ARGS+=(
+        "--/app/livestream/fixedHostPort=${ISAACSIM_STREAM_PORT}"
+        "--/app/livestream/publicEndpointPort=${ISAACSIM_STREAM_PORT}"
+        "--/exts/omni.kit.livestream.app/primaryStream/streamPort=${ISAACSIM_STREAM_PORT}"
+      )
       stream_desc="${ISAACSIM_STREAM_PORT} (fixed)"
     else
       # 범위에서 자동 선택: 여러 인스턴스가 같은 호스트에서 공존할 수 있다.
@@ -242,6 +275,9 @@ case "$MODE" in
         "--/app/livestream/minHostPort=${stream_min}"
         "--/app/livestream/maxHostPort=${stream_max}"
       )
+      # 6.0 에는 호스트 포트 범위 설정이 없다. 포트를 주지 않으면
+      #   extension 이 빈 포트를 스스로 골라 같은 동작을 대신한다.
+      #   5.0 의 publicEndpointPort 도 범위에서 자동 선택되므로 넘기지 않는다.
       stream_desc="auto ${stream_min}-${stream_max}"
     fi
     [[ "${SIM_STREAM_DEBUG:-0}" == "1" ]] && ISAAC_ARGS+=("--/app/livestream/logLevel=info")
